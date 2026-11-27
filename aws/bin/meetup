@@ -1,0 +1,1234 @@
+#!/usr/bin/env bash
+# A gosh meetup on AWS: one small server, as gosh's docs/AWS.md describes it, at an
+# IPv6 address derived from the server's ssh host key, that stops itself when idle. It has an IPv4
+# address as well while it runs, for the many networks with no IPv6; MEETUP_IPV4=0: IPv6 only.
+#
+# Usage: bin/meetup <profile> <command>     (<profile>: the AWS CLI profile of your account)
+#
+#   key       make the server's ssh host key, in the state directory (once; keep a copy safe)
+#   address   print the address the key gives (the full one once the VPC exists)
+#   status    what exists in the account, and whether the server is at the key's address (read-only)
+#   up        create what is missing: VPC, subnet, gateway, route, security group, key pair, server
+#   install   give the server its host key, put gosh on it and start the meetup (run from a machine
+#             with IPv6 and the ssh key the server was made with)
+#   dns       name it: HOSTHALF.$MEETUP_ZONE, e.g. 3f2a-91c4-0b7e-6d58.example.org (AAAA, and A)
+#   jump PORT PUBKEYFILE   let the holder of that ssh key keep a reverse tunnel open on PORT here
+#   start     start the server after it has stopped itself; same address, same keys, same tickets
+#   stop      stop it now
+#   touch     one datagram to the meetup (a STUN request), which counts as use, so its idle hour
+#             starts again; no answer: start it, by the waker if it is set up (no AWS login), else
+#             by the AWS API
+#   wake-setup  make or update the waker, a Lambda behind a function URL that starts the server
+#             when given the secret wake-secret in the state directory (made once)
+#   wake      ask the waker to start the server, and wait for it (no AWS login)
+#   wake-check  check, read only, that the waker's role may start this server and do nothing else
+#   down      delete everything `up` made. The host key files are kept.
+#
+# The state directory, MEETUP_STATE [~/.config/gosh-cloud/<profile>], is this side's: the host key,
+# the waker's secret and URL, the address the meetup last answered at, and an ssh config for it.
+# It holds secrets and belongs in no repository: back it up somewhere private. (If it is put inside
+# a git repository, that one must be encrypted by git-crypt, or `key` refuses.)
+#
+# The ssh config: `install`, `start`, `wake` and `touch` write ssh_config and known_hosts in the
+# state directory: the host gosh-meetup, at the address that answered from this machine (an IPv4
+# address is a new one at each start), checked against the kept host key. With one line at the top
+# of ~/.ssh/config,
+#     Include ~/.config/gosh-cloud/*/ssh_config
+# `ssh gosh-meetup` and `gosh --meetup=gosh-meetup HOST` follow it (gosh asks `ssh -G`). So no name
+# in DNS is needed.
+#
+# The ssh host key is the one thing to keep: ssh is the meetup's only authority (gosh,
+# src/meetup/README.md), so the host key is the meetup's identity, and here its address too.
+# It is made on this side by `key`, kept in the state directory, and put on the server by
+# `install`. Everything else is rebuilt by `up` and `install`; the same key gives the same host
+# half of the address in any VPC.
+#
+# The address: Amazon chooses the VPC's /56. The subnet is its first /64. The host half is the
+# first 64 bits of the key's ordinary SHA-256 fingerprint, that is of SHA-256 over the public
+# key as ssh sends it. Anyone can check it:
+#     ssh-keyscan -t ed25519 HOST | ssh-keygen -l -E sha256 -f -      (base64 of the same hash)
+#
+# The name, if you have a domain: the host half with hyphens, 3f2a-91c4-0b7e-6d58, under a zone
+# of yours in Route 53 (about $0.50/month for the zone, and the domain's own price). So the key
+# gives the name, and the name says what the last 64 bits of its address must be. `dns` writes
+# the record in Route 53 and the name on the server as the tag "dns"; `status` then looks it up.
+# After a rebuild in a new VPC the name is the same and `dns` moves it to the new address.
+#
+# IPv4 as well (unless MEETUP_IPV4=0 when `up` makes the subnet): the subnet is dual-stack and the server
+# is given a public IPv4 address by Amazon. That address is charged by the hour while the server
+# runs, is given up when it stops, and is a new one at each start; so the name's A record is
+# written again by `start` (and by `dns`, `install`). A stopped server, by `stop` or by itself,
+# keeps its A record until the next `start` writes the new address (taking it away on `stop` left
+# networks with no IPv6 unable to resolve the name for minutes after the next start, from the
+# negative cache). Meanwhile the old address may be someone
+# else's, which ssh's host key check and the meetup's tickets do not trust. For `start`
+# to write the record the zone must be in the same account as the server; `dns` notes the
+# zone on the server (tag "dnszone") when it is.
+#
+# The server as a jump (`jump`): a machine with no way in keeps a reverse ssh tunnel open to this
+# server, and you reach it through here; gosh's guide, case 2. The meetup passes datagrams, not
+# ssh: the jump is this server's sshd. `jump` makes the user `tunnel` here, who has no shell and
+# whose key may do one thing: listen on that port of this server's loopback. A tunnel left open
+# is not a login for the idle check, or the server would never stop; when it does stop the
+# tunnel drops, and the machine must be set to open it again (it will, once `start` has run).
+#
+# The meetup's master key is not kept: the server makes it the first time the meetup runs and it
+# is never copied (gosh's guide). A rebuilt server has a new one, and tickets from the old are no
+# good; a session fetches its ticket by ssh when it needs one.
+#
+# How `install` first trusts a new server: a new server starts with a host key of its own
+# making. `install` reads that key from the server's console output, which comes through the AWS
+# API, logs in against it, puts the kept key in its place and restarts ssh. After that every
+# login here is checked against the kept key. Nothing is taken on first use. Where the console
+# shows only the key's SHA256 fingerprint (Alpine), the key the server offers is taken only if
+# it has that fingerprint.
+#
+# Stopping when idle: a stopped server costs its disk and nothing else. Every 5 minutes the
+# server looks at two things: datagrams that reached the meetup (counted by systemd for the
+# service, or on Alpine by an nftables counter the idle check sets up) and logins (an ssh
+# session of anyone but `tunnel`). After MEETUP_IDLE minutes with neither it powers off, which on
+# EC2 stops it. `start` brings it back in about half a minute; whoever wants the meetup has to
+# start it first.
+#
+# The image decides the disk and the init system. alpine: Alpine Linux, its newest 3.x
+# cloud-init image, a 1 GB disk, login alpine, OpenRC and doas; gosh's static musl build (gosh
+# 0.3.1 and later). al2023: Amazon Linux 2023 minimal, a 2 GB disk, login ec2-user, systemd.
+# debian: Debian 13, login admin, systemd; its disk is whatever Debian's image has (8 GB, as far
+# as known). The glibc builds need glibc 2.34 or later.
+#
+# gosh goes on as the release's two programs in ~/.local/bin, unpacked on this side after the
+# check against SHA256SUMS; not by the release's install.sh, which needs tar on the server.
+#
+# The waker (`wake-setup`): EC2 has no wake-on-LAN, a stopped server answers nothing, and starting
+# it took an AWS login. The waker is a Lambda, gosh-meetup-wake (meetup/wake.py), behind a public
+# function URL. A POST with the secret in the header X-Meetup-Wake starts the server, waits for it
+# and writes its name's records, as `start` does. Its role is its own and may only describe
+# instances, start this one server (by its id), UPSERT the A and AAAA records of the server's own
+# name (if it has one), and write its own log; all but the log only from inside the function.
+# `wake-check` asks AWS whether that is so (see wake_policy). Made again by `up`, the server has a
+# new id: run `wake-setup` again. The secret is made here (wake-secret in the state directory, mode
+# 600); the function keeps only its SHA-256. `wake-setup` writes the URL, the name if any and the
+# IPv6 address to wake.env there, which `touch` and `wake` read. A new secret: delete wake-secret
+# and run `wake-setup` again. The worst a leaked secret allows is starting the meetup, which stops
+# itself again after its idle hour; at most two run at once. `wake-setup` needs, in IAM:
+# GetRole, CreateRole, PutRolePolicy, PassRole; in Lambda: GetFunction, CreateFunction,
+# UpdateFunctionCode, UpdateFunctionConfiguration, PutFunctionConcurrency, AddPermission,
+# Get/CreateFunctionUrlConfig; in logs: CreateLogGroup, PutRetentionPolicy. Its cost is a few
+# invocations a month, inside Lambda's free tier.
+#
+# Environment (defaults in brackets):
+#   MEETUP_STATE     this side's state directory [~/.config/gosh-cloud/<profile>]
+#   MEETUP_REGION    [us-west-2]
+#   MEETUP_TYPE      instance type, ARM and Nitro [t4g.nano]
+#   MEETUP_IMAGE     alpine, al2023 or debian, when `up` makes the server [alpine]
+#   MEETUP_PORT      the meetup's UDP port [3478]
+#   MEETUP_IDLE      minutes with no datagram and no login before it stops itself; 0: never [60]
+#   MEETUP_IPV4      when `up` makes the subnet: 1, IPv4 as well as IPv6; 0, IPv6 only [1]
+#   MEETUP_SSH_FROM  IPv6 range allowed to ssh in [::/0, as gosh's guide has it]
+#   MEETUP_SSH_FROM4 IPv4 range allowed to ssh in, when it has IPv4 [0.0.0.0/0]
+#   MEETUP_SSH_PUB   ssh public key to log in with [~/.ssh/id_ed25519.pub]
+#   MEETUP_ZONE      for `dns`: the hosted zone to put the name in, e.g. example.org
+#   MEETUP_ZONE_PROFILE  for `dns`: the profile that holds that zone [the same profile]
+#   MEETUP_JUMP      user@host with IPv6 that `install` goes through, when this machine has none
+#   GOSH_VERSION     gosh release to install [0.3.1]
+#   MEETUP_YES=1     do not ask before `up`
+#
+# Cost, about, t4g.nano: stopped, its disk, $0.08/month a GB (alpine $0.08, al2023 $0.16);
+# running $0.0042/hour, so $3/month if never stopped. IPv6 address free. With no IPv4 address only machines with IPv6 can reach
+# it; with one, $0.005/hour more while it runs ($3.60/month if never stopped).
+#
+# The profile needs, in EC2: Describe*, GetConsoleOutput, CreateVpc, CreateSubnet,
+# CreateInternetGateway, AttachInternetGateway, CreateRoute, CreateSecurityGroup,
+# AuthorizeSecurityGroupIngress, ImportKeyPair, RunInstances, CreateTags, StartInstances,
+# StopInstances, and for `down` TerminateInstances and the matching Delete*/Detach*; and
+# ssm:GetParameter on the public parameter that names the image (al2023, debian; Alpine's is
+# found by DescribeImages, owner 538276064493, Alpine's own account). `dns` needs, in the zone's
+# account, route53:ListHostedZonesByName and ChangeResourceRecordSets. `start` and `stop` alone need
+# DescribeInstances, StartInstances and StopInstances.
+#
+# Run 2026-11-19 and 20 against one account, before it moved here (images al2023 and alpine):
+# key, up, install, dns, jump, start, stop, touch, wake-setup and wake, and the server seen to stop
+# itself. Not run: down, the debian image. Not run yet as it is here: the state directory, the ssh
+# config, and the waker with no name.
+set -euo pipefail
+
+die() { echo "meetup: $*" >&2; exit 1; }
+say() { echo "meetup: $*"; }
+
+[ $# -ge 2 ] || { sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+P=$1 CMD=$2
+export AWS_PROFILE=$P AWS_PAGER=""
+export AWS_REGION=${MEETUP_REGION:-us-west-2}
+export AWS_DEFAULT_REGION=$AWS_REGION
+NAME=gosh-meetup
+TYPE=${MEETUP_TYPE:-t4g.nano}
+PORT=${MEETUP_PORT:-3478}
+SSH_FROM=${MEETUP_SSH_FROM:-::/0}
+SSH_FROM4=${MEETUP_SSH_FROM4:-0.0.0.0/0}
+SSH_PUB=${MEETUP_SSH_PUB:-$HOME/.ssh/id_ed25519.pub}
+V=${GOSH_VERSION:-0.3.1}
+IDLE=${MEETUP_IDLE:-60}
+IPV4=${MEETUP_IPV4:-1}
+IMAGE=${MEETUP_IMAGE:-alpine}
+AMI_PARAM=
+case $IMAGE in
+  alpine) IMAGE_LOGIN=alpine ;;
+  al2023) AMI_PARAM=/aws/service/ami-amazon-linux-latest/al2023-ami-minimal-kernel-default-arm64; IMAGE_LOGIN=ec2-user ;;
+  debian) AMI_PARAM=/aws/service/debian/release/13/latest/arm64; IMAGE_LOGIN="admin" ;;
+  *) die "MEETUP_IMAGE is alpine, al2023 or debian, not '$IMAGE'" ;;
+esac
+
+STATE=${MEETUP_STATE:-$HOME/.config/gosh-cloud/$P}
+case $STATE in /*) ;; *) STATE=$PWD/$STATE ;; esac   # before the cd below
+cd "$(dirname "$0")/.."
+KEY=$STATE/ssh_host_ed25519_key
+
+# --- the key and the address -------------------------------------------------------------------
+
+key_check() {
+  [ -f "$KEY" ] && [ -f "$KEY.pub" ] || die "no host key at $KEY: run 'bin/meetup $P key' first"
+  [ "$(cut -d' ' -f1 "$KEY.pub")" = ssh-ed25519 ] || die "$KEY.pub is not an ed25519 key"
+}
+
+# "ssh-ed25519 AAAA...": the public key without its comment.
+pub() { cut -d' ' -f1,2 "$KEY.pub"; }
+
+# iid <"type base64">: the host half of the address, 16 hex digits: the first 64 bits of the
+# key's SHA-256 fingerprint.
+iid() { cut -d' ' -f2 <<<"$1" | openssl base64 -d -A | openssl dgst -sha256 -binary | head -c 8 | xxd -p; }
+
+# The host half as a name: 3f2a-91c4-0b7e-6d58.
+label() { local i; i=$(iid "$(pub)"); echo "${i:0:4}-${i:4:4}-${i:8:4}-${i:12:4}"; }
+
+# resolves <name> <address>: does the name have that AAAA record? Asked with dig where there is
+# one: a machine with no IPv6 of its own may be told nothing by its own lookup (seen on macOS).
+resolves() {
+  local got
+  if command -v dig >/dev/null; then got=$(dig +short AAAA "$1" | tr '\n' ' ')$(dig +short A "$1" | tr '\n' ' ')
+  else got=$(python3 -I -c 'import socket,sys
+try: print(*{a[4][0] for a in socket.getaddrinfo(sys.argv[1],None,socket.AF_INET6)})
+except OSError: pass' "$1"); fi
+  python3 -I -c 'import ipaddress,sys
+want=ipaddress.ip_address(sys.argv[1])
+sys.exit(0 if any(ipaddress.ip_address(a)==want for a in sys.argv[2:]) else 1)' "$2" $got
+}
+
+# subnet64 <vpc /56>: its first /64.
+subnet64() {
+  python3 -I -c 'import ipaddress,sys
+print(next(ipaddress.ip_network(sys.argv[1]).subnets(new_prefix=64)))' "$1"
+}
+
+# address <subnet /64> <iid>: the address.
+address() {
+  python3 -I -c 'import ipaddress,sys
+net=ipaddress.ip_network(sys.argv[1])
+assert net.prefixlen==64, "subnet is not a /64"
+print(ipaddress.ip_address(int(net.network_address)+int(sys.argv[2],16)))' "$1" "$2"
+}
+
+# --- what exists (all "None" when absent) ------------------------------------------------------
+
+ec2() { aws ec2 "$@" --output text; }
+none() { [ -z "$1" ] || [ "$1" = None ]; }
+F="Name=tag:Name,Values=$NAME"
+tags() { echo "ResourceType=$1,Tags=[{Key=Name,Value=$NAME}]"; }
+
+vpc_id() { ec2 describe-vpcs --filters "$F" --query 'Vpcs[0].VpcId'; }
+vpc_p56() { ec2 describe-vpcs --vpc-ids "$1" --query 'Vpcs[0].Ipv6CidrBlockAssociationSet[?Ipv6CidrBlockState.State==`associated`]|[0].Ipv6CidrBlock'; }
+subnet_id() { ec2 describe-subnets --filters "$F" --query 'Subnets[0].SubnetId'; }
+subnet_cidr() { ec2 describe-subnets --subnet-ids "$1" --query 'Subnets[0].Ipv6CidrBlockAssociationSet[0].Ipv6CidrBlock'; }
+subnet_cidr4() { ec2 describe-subnets --subnet-ids "$1" --query 'Subnets[0].CidrBlock'; }
+igw_id() { ec2 describe-internet-gateways --filters "$F" --query 'InternetGateways[0].InternetGatewayId'; }
+igw_vpc() { ec2 describe-internet-gateways --internet-gateway-ids "$1" --query 'InternetGateways[0].Attachments[0].VpcId'; }
+main_rtb() { ec2 describe-route-tables --filters "Name=vpc-id,Values=$1" Name=association.main,Values=true --query 'RouteTables[0].RouteTableId'; }
+rtb_default() { ec2 describe-route-tables --route-table-ids "$1" --query 'RouteTables[0].Routes[?DestinationIpv6CidrBlock==`::/0`]|[0].GatewayId'; }
+rtb_default4() { ec2 describe-route-tables --route-table-ids "$1" --query 'RouteTables[0].Routes[?DestinationCidrBlock==`0.0.0.0/0`]|[0].GatewayId'; }
+sg_id() { ec2 describe-security-groups --filters "Name=group-name,Values=$NAME" "Name=vpc-id,Values=$1" --query 'SecurityGroups[0].GroupId'; }
+keypair() { ec2 describe-key-pairs --filters "Name=key-name,Values=$NAME" --query 'KeyPairs[0].KeyName'; }
+instance_id() { ec2 describe-instances --filters "$F" Name=instance-state-name,Values=pending,running,stopping,stopped --query 'Reservations[0].Instances[0].InstanceId'; }
+instance_addr() { ec2 describe-instances --instance-ids "$1" --query 'Reservations[0].Instances[0].NetworkInterfaces[0].Ipv6Addresses[0].Ipv6Address'; }
+# The name to log in to a server by: `up` wrote it on the server as the tag "login".
+instance_addr4() { ec2 describe-instances --instance-ids "$1" --query 'Reservations[0].Instances[0].PublicIpAddress'; }
+instance_dnszone() { ec2 describe-instances --instance-ids "$1" --query 'Reservations[0].Instances[0].Tags[?Key==`dnszone`]|[0].Value'; }
+instance_login() { ec2 describe-instances --instance-ids "$1" --query 'Reservations[0].Instances[0].Tags[?Key==`login`]|[0].Value'; }
+instance_dns() { ec2 describe-instances --instance-ids "$1" --query 'Reservations[0].Instances[0].Tags[?Key==`dns`]|[0].Value'; }
+instance_state() { ec2 describe-instances --instance-ids "$1" --query 'Reservations[0].Instances[0].State.Name'; }
+account() { aws sts get-caller-identity --query Account --output text; }
+
+# The image `up` starts the server from. Alpine publishes no SSM parameter: its newest 3.x
+# cloud-init image for arm64 with UEFI, from Alpine's own account, by version.
+ami_id() {
+  if [ -n "$AMI_PARAM" ]; then aws ssm get-parameter --name "$AMI_PARAM" --query Parameter.Value --output text; return; fi
+  ec2 describe-images --owners 538276064493 --filters 'Name=name,Values=alpine-3.*-aarch64-uefi-cloudinit-r*' \
+      Name=state,Values=available --query 'Images[].[Name,ImageId]' | sort -V | tail -n 1 | cut -f2
+}
+
+# Run first in every command run as root on the server: sudo, or doas where there is no sudo (Alpine).
+ROOT='S=sudo; command -v sudo >/dev/null 2>&1 || S=doas'
+
+# The kept ed25519 key as the server's only host key: the others removed, and on Alpine its sshd
+# service told not to make them again when it starts (it makes any that are missing). After ROOT.
+ONEKEY='if [ -f /etc/conf.d/sshd ] && ! grep -q "^sshd_disable_keygen=yes" /etc/conf.d/sshd; then
+        echo sshd_disable_keygen=yes | $S tee -a /etc/conf.d/sshd >/dev/null; fi
+      $S rm -f /etc/ssh/ssh_host_rsa_key /etc/ssh/ssh_host_rsa_key.pub /etc/ssh/ssh_host_ecdsa_key /etc/ssh/ssh_host_ecdsa_key.pub'
+
+# The address the key gives in the subnet that exists; dies if there is no subnet yet.
+want_addr() {
+  local s; s=$(subnet_id); none "$s" && die "no subnet yet: run 'bin/meetup $P up'"
+  address "$(subnet_cidr "$s")" "$(iid "$(pub)")"
+}
+
+# console_key: reads a server's console output; prints the ed25519 host key it made at its
+# first start ("ssh-ed25519 AAAA..."), from the block cloud-init prints, or nothing.
+console_key() {
+  sed -n '/BEGIN SSH HOST KEY KEYS/,/END SSH HOST KEY KEYS/p' \
+    | grep -oE 'ssh-ed25519 AAAA[A-Za-z0-9+/=]+' | tail -n 1 || true
+}
+
+# console_fp: the same where cloud-init does not print the keys (Alpine's lacks the helper): the
+# SHA256 fingerprint ssh-keygen printed when it made the ed25519 key, or nothing.
+console_fp() {
+  grep -A5 'Generating public/private ed25519 key pair' | grep -oE 'SHA256:[A-Za-z0-9+/]+' | tail -n 1 || true
+}
+
+# ssh_conf ADDRESS [LOGIN]: the state directory's ssh_config and known_hosts: the host gosh-meetup
+# at that address, checked against the kept key. LOGIN: else the one the file has already.
+ssh_conf() {
+  local addr=$1 login=${2:-} f=$STATE/ssh_config
+  [ -f "$KEY.pub" ] || return 0
+  [ -n "$login" ] || login=$(sed -n 's/^ *User //p' "$f" 2>/dev/null | head -n 1)
+  echo "$NAME $(pub)" >"$STATE/known_hosts"
+  { echo "# written by bin/meetup $P: the address the meetup last answered at from this machine"
+    echo "Host $NAME"
+    echo "  HostName $addr"
+    [ -z "$login" ] || echo "  User $login"
+    echo "  HostKeyAlias $NAME"
+    echo "  UserKnownHostsFile \"$STATE/known_hosts\""
+    echo "  StrictHostKeyChecking yes"
+  } >"$f"
+}
+
+# --- commands ----------------------------------------------------------------------------------
+
+cmd_key() {
+  [ -e "$KEY" ] || [ -e "$KEY.pub" ] && die "$KEY exists; it is never replaced here (a new key is a new address)"
+  mkdir -p -m 700 "$STATE"
+  if git -C "$STATE" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git -C "$STATE" config --get filter.git-crypt.clean >/dev/null \
+      || die "$STATE is in a git repository that git-crypt does not encrypt, or is locked: the key would be committed in the clear"
+  fi
+  ssh-keygen -q -t ed25519 -N '' -C "$NAME" -f "$KEY"
+  key_check
+  say "made $KEY and $KEY.pub; host half of the address: $(iid "$(pub)")"
+  say "keep a copy of $STATE somewhere private: the key is the meetup's identity and its address"
+}
+
+cmd_address() {
+  key_check
+  local i s; i=$(iid "$(pub)")
+  say "host key:  $(ssh-keygen -l -E sha256 -f "$KEY.pub" | cut -d' ' -f2)"
+  say "host half: ${i:0:4}:${i:4:4}:${i:8:4}:${i:12:4}"
+  if s=$(subnet_id 2>/dev/null) && ! none "$s"; then say "address:   $(address "$(subnet_cidr "$s")" "$i")"
+  else say "address:   not known until 'up' has made the subnet (Amazon chooses the first 64 bits)"; fi
+}
+
+cmd_status() {
+  say "account $(account), region $AWS_REGION"
+  local vpc sub igw sg i a w
+  vpc=$(vpc_id); sub=$(subnet_id); igw=$(igw_id); i=$(instance_id)
+  sg=None; none "$vpc" || sg=$(sg_id "$vpc")
+  echo "  vpc            $vpc $(none "$vpc" || vpc_p56 "$vpc")"
+  echo "  subnet         $sub $(none "$sub" || { subnet_cidr "$sub"; subnet_cidr4 "$sub" | grep -v None; } | tr '\n' ' ')"
+  echo "  gateway        $igw"
+  echo "  security group $sg"
+  echo "  key pair       $(keypair)"
+  echo "  server         $i $(none "$i" || instance_state "$i")"
+  [ -f "$KEY.pub" ] || { echo "  host key       none at $KEY"; return 0; }
+  key_check
+  none "$sub" && { echo "  address        no subnet yet; host half $(iid "$(pub)")"; return 0; }
+  w=$(want_addr)
+  if none "$i"; then echo "  address        $w (from the key; no server yet)"; return 0; fi
+  a=$(instance_addr "$i")
+  if [ "$a" = "$w" ]; then echo "  address        $a (as the key gives)"
+  else echo "  address        $a, but the key gives $w"; return 1; fi
+  local a4 d; a4=$(instance_addr4 "$i"); d=$(instance_dns "$i")
+  none "$a4" || echo "  IPv4 address   $a4 (Amazon's, until it stops)"
+  if none "$d"; then echo "  name           none: MEETUP_ZONE=... bin/meetup $P dns"
+  elif ! resolves "$d" "$a"; then echo "  name           $d does not resolve to the address here"; return 1
+  elif ! none "$a4" && ! resolves "$d" "$a4"; then echo "  name           $d resolves to the address, but not to $a4: bin/meetup $P start"; return 1
+  else echo "  name           $d (resolves to the address$(none "$a4" || echo "es"))"; fi
+}
+
+# allow <protocol> <from port> <to port> <ipv6 range>: a rule in $SG, made once.
+allow() {
+  local out
+  if ! out=$(aws ec2 authorize-security-group-ingress --group-id "$SG" \
+      --ip-permissions "IpProtocol=$1,FromPort=$2,ToPort=$3,Ipv6Ranges=[{CidrIpv6=$4}]" 2>&1 >/dev/null); then
+    grep -q InvalidPermission.Duplicate <<<"$out" || die "$out"
+  fi
+}
+
+# allow4: the same, for an IPv4 range.
+allow4() {
+  local out
+  if ! out=$(aws ec2 authorize-security-group-ingress --group-id "$SG" \
+      --ip-permissions "IpProtocol=$1,FromPort=$2,ToPort=$3,IpRanges=[{CidrIp=$4}]" 2>&1 >/dev/null); then
+    grep -q InvalidPermission.Duplicate <<<"$out" || die "$out"
+  fi
+}
+
+# dns_sync <instance>: the name's records as the server is now, in the zone `dns` noted on it:
+# AAAA its address; A its IPv4 address, or none when it has none. Nothing if no zone is noted.
+dns_sync() {
+  local i=$1 name zid a a4 old changes
+  name=$(instance_dns "$i"); zid=$(instance_dnszone "$i")
+  if none "$name" || none "$zid"; then return 0; fi
+  a=$(instance_addr "$i"); a4=$(instance_addr4 "$i")
+  changes="{\"Action\":\"UPSERT\",\"ResourceRecordSet\":{\"Name\":\"$name.\",\"Type\":\"AAAA\",\"TTL\":300,\"ResourceRecords\":[{\"Value\":\"$a\"}]}}"
+  if ! none "$a4"; then
+    changes="$changes,{\"Action\":\"UPSERT\",\"ResourceRecordSet\":{\"Name\":\"$name.\",\"Type\":\"A\",\"TTL\":60,\"ResourceRecords\":[{\"Value\":\"$a4\"}]}}"
+  else
+    old=$(aws route53 list-resource-record-sets --hosted-zone-id "$zid" --query "ResourceRecordSets[?Name==\`$name.\` && Type==\`A\`]|[0]" --output json)
+    [ "$old" = null ] || changes="$changes,{\"Action\":\"DELETE\",\"ResourceRecordSet\":$old}"
+  fi
+  aws route53 change-resource-record-sets --hosted-zone-id "$zid" --change-batch "{\"Comment\":\"gosh meetup (bin/meetup)\",\"Changes\":[$changes]}" >/dev/null
+  say "$name: AAAA $a$(none "$a4" && echo ", no A" || echo ", A $a4")"
+}
+
+cmd_up() {
+  key_check
+  [ -f "$SSH_PUB" ] || die "no ssh public key at $SSH_PUB (MEETUP_SSH_PUB)"
+  local acct; acct=$(account)
+  say "account $acct, region $AWS_REGION: a $TYPE server, about \$4/month until 'down'"
+  if [ "${MEETUP_YES:-}" != 1 ]; then
+    read -r -p "create what is missing? [y/N] " ok; [ "$ok" = y ] || die "nothing done"
+  fi
+
+  local vpc p56 sub s64 igw rtb i addr ami
+  vpc=$(vpc_id)
+  if none "$vpc"; then
+    vpc=$(ec2 create-vpc --cidr-block 10.86.0.0/24 --amazon-provided-ipv6-cidr-block \
+          --tag-specifications "$(tags vpc)" --query Vpc.VpcId)
+    say "made vpc $vpc"
+  fi
+  p56=None
+  for _ in $(seq 30); do p56=$(vpc_p56 "$vpc"); none "$p56" || break; sleep 2; done
+  none "$p56" && die "vpc $vpc has no IPv6 block yet; try again"
+
+  sub=$(subnet_id)
+  if none "$sub"; then
+    s64=$(subnet64 "$p56")
+    if [ "$IPV4" = 1 ]; then
+      sub=$(ec2 create-subnet --vpc-id "$vpc" --cidr-block 10.86.0.0/26 --ipv6-cidr-block "$s64" \
+            --tag-specifications "$(tags subnet)" --query Subnet.SubnetId)
+      say "made subnet $sub $s64 and 10.86.0.0/26"
+    else
+      sub=$(ec2 create-subnet --vpc-id "$vpc" --ipv6-native --ipv6-cidr-block "$s64" \
+            --tag-specifications "$(tags subnet)" --query Subnet.SubnetId)
+      say "made subnet $sub $s64"
+    fi
+  fi
+  s64=$(subnet_cidr "$sub")
+  local v4=no; none "$(subnet_cidr4 "$sub")" || v4=yes
+  [ "$IPV4" != 1 ] || [ $v4 = yes ] || die "subnet $sub is IPv6 only and cannot be changed: end the server, delete the subnet, and 'up' again with MEETUP_IPV4=1 (the VPC, and so the address, stay)"
+
+  igw=$(igw_id)
+  if none "$igw"; then
+    igw=$(ec2 create-internet-gateway --tag-specifications "$(tags internet-gateway)" --query InternetGateway.InternetGatewayId)
+    say "made gateway $igw"
+  fi
+  none "$(igw_vpc "$igw")" && aws ec2 attach-internet-gateway --internet-gateway-id "$igw" --vpc-id "$vpc"
+  rtb=$(main_rtb "$vpc")
+  if none "$(rtb_default "$rtb")"; then
+    aws ec2 create-route --route-table-id "$rtb" --destination-ipv6-cidr-block ::/0 --gateway-id "$igw" >/dev/null
+    say "routed ::/0 to $igw"
+  fi
+  if [ $v4 = yes ] && none "$(rtb_default4 "$rtb")"; then
+    aws ec2 create-route --route-table-id "$rtb" --destination-cidr-block 0.0.0.0/0 --gateway-id "$igw" >/dev/null
+    say "routed 0.0.0.0/0 to $igw"
+  fi
+
+  SG=$(sg_id "$vpc")
+  if none "$SG"; then
+    SG=$(ec2 create-security-group --group-name "$NAME" --description "gosh meetup: ssh, sessions, meetup" \
+         --vpc-id "$vpc" --tag-specifications "$(tags security-group)" --query GroupId)
+    say "made security group $SG"
+  fi
+  allow tcp 22 22 "$SSH_FROM"          # ssh: logging in, tickets, the relay
+  allow udp 60000 61000 ::/0           # sessions straight to this server
+  allow udp "$PORT" "$PORT" ::/0       # the meetup
+  if [ $v4 = yes ]; then
+    allow4 tcp 22 22 "$SSH_FROM4"; allow4 udp 60000 61000 0.0.0.0/0; allow4 udp "$PORT" "$PORT" 0.0.0.0/0
+  fi
+
+  if none "$(keypair)"; then
+    aws ec2 import-key-pair --key-name "$NAME" --public-key-material "fileb://$SSH_PUB" >/dev/null
+    say "imported $SSH_PUB as key pair $NAME"
+  fi
+
+  addr=$(address "$s64" "$(iid "$(pub)")")
+  i=$(instance_id)
+  if none "$i"; then
+    ami=$(ami_id); none "$ami" && die "found no $IMAGE image"
+    i=$(ec2 run-instances --image-id "$ami" --instance-type "$TYPE" --key-name "$NAME" \
+        --network-interfaces "DeviceIndex=0,SubnetId=$sub,Groups=$SG,Ipv6Addresses=[{Ipv6Address=$addr}]$([ $v4 = yes ] && echo ,AssociatePublicIpAddress=true)" \
+        --metadata-options HttpTokens=required,HttpEndpoint=enabled,HttpProtocolIpv6=enabled \
+        --credit-specification CpuCredits=standard \
+        --instance-initiated-shutdown-behavior stop \
+        --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$NAME},{Key=login,Value=$IMAGE_LOGIN}]" "$(tags volume)" \
+        --query 'Instances[0].InstanceId')
+    say "started server $i ($IMAGE, $ami); waiting for it to run"
+    aws ec2 wait instance-running --instance-ids "$i"
+  elif [ "$(instance_addr "$i")" != "$addr" ]; then
+    die "server $i is at $(instance_addr "$i"), but the key gives $addr; 'down' and 'up' again, or move the address by hand"
+  fi
+
+  say "server $i at $addr$(none "$(instance_addr4 "$i")" || echo " and $(instance_addr4 "$i")")"
+  say "it does not have its host key yet: bin/meetup $P install   (its console output can take a few minutes to appear)"
+}
+
+cmd_install() {
+  key_check
+  local i addr tmp rel pkg first n LOGIN f
+  i=$(instance_id); none "$i" && die "no server: run 'bin/meetup $P up'"
+  [ "$(instance_state "$i")" = running ] || die "server $i is $(instance_state "$i"): run 'bin/meetup $P start'"
+  LOGIN=$(instance_login "$i"); none "$LOGIN" && die "server $i has no login tag"
+  addr=$(instance_addr "$i")
+  [ "$addr" = "$(want_addr)" ] || die "server is at $addr, not the address the key gives"
+
+  tmp=$(mktemp -d)
+  # Expanded now on purpose: tmp is local, and gone when EXIT comes.
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmp'" EXIT
+  # (at: where ssh goes. Its IPv4 address when it has one, which any network reaches.)
+  local at=$addr at_scp="[$addr]" a4; a4=$(instance_addr4 "$i")
+  if ! none "$a4"; then at=$a4; at_scp=$a4; fi
+  echo "$at $(pub)" >"$tmp/known"
+  # (J: through MEETUP_JUMP if this machine has no IPv6. The server's host key is still checked here.)
+  local J=(); [ -n "${MEETUP_JUMP:-}" ] && J=(-J "$MEETUP_JUMP")
+  local O=(${J[@]+"${J[@]}"} -o "UserKnownHostsFile=$tmp/known" -o StrictHostKeyChecking=yes -o ConnectTimeout=15)
+  local SSH=(ssh "${O[@]}" "$LOGIN@$at")
+
+  # The host key. Already the kept one? Then nothing to do. If not, log in against the key the
+  # server made for itself, as its console output gives it, and put the kept one in its place.
+  if ! ssh "${O[@]}" -o BatchMode=yes "$LOGIN@$at" true 2>/dev/null; then
+    first=
+    local out fp scanned
+    for n in $(seq 20); do
+      out=$(ec2 get-console-output --instance-id "$i" --latest --query Output)
+      first=$(console_key <<<"$out")
+      # Only a fingerprint: take the key the server offers if, and only if, it has that fingerprint.
+      if [ -z "$first" ] && fp=$(console_fp <<<"$out") && [ -n "$fp" ]; then
+        if [ -n "${MEETUP_JUMP:-}" ]; then scanned=$(ssh "$MEETUP_JUMP" ssh-keyscan -t ed25519 "$at" 2>/dev/null)
+        else scanned=$(ssh-keyscan -t ed25519 "$at" 2>/dev/null); fi
+        scanned=$(grep -oE 'ssh-ed25519 AAAA[A-Za-z0-9+/=]+' <<<"$scanned" | head -n 1 || true)
+        if [ -n "$scanned" ] && [ "$(ssh-keygen -l -E sha256 -f - <<<"x $scanned" | cut -d' ' -f2)" = "$fp" ]; then first=$scanned
+        else die "the key $at offers is not the one its console output gives ($fp)"; fi
+      fi
+      [ -n "$first" ] && break
+      [ "$n" = 1 ] && say "waiting for the server's console output to show the key it started with"
+      sleep 15
+    done
+    [ -n "$first" ] || die "the console output of $i shows no host key yet; try again in a few minutes"
+    echo "$at $first" >"$tmp/first"
+    local O1=(${J[@]+"${J[@]}"} -o "UserKnownHostsFile=$tmp/first" -o StrictHostKeyChecking=yes -o ConnectTimeout=15)
+    scp "${O1[@]}" -q "$KEY" "$KEY.pub" "$LOGIN@$at_scp:" \
+      || die "could not log in to $at against the key in its console output (is this machine on IPv6, or MEETUP_JUMP set? is $SSH_PUB's key loaded?)"
+    ssh "${O1[@]}" "$LOGIN@$at" "$ROOT"'
+      set -e
+      $S install -o root -g root -m 600 ssh_host_ed25519_key /etc/ssh/ssh_host_ed25519_key
+      $S install -o root -g root -m 644 ssh_host_ed25519_key.pub /etc/ssh/ssh_host_ed25519_key.pub
+      rm -f ssh_host_ed25519_key ssh_host_ed25519_key.pub
+      '"$ONEKEY"'
+      $S sshd -t
+      if command -v rc-service >/dev/null; then $S rc-service sshd restart
+      else $S systemctl restart sshd 2>/dev/null || $S systemctl restart ssh; fi
+    '
+    "${SSH[@]}" true || die "the server does not answer with the kept host key after the change"
+    say "the server has its host key"
+  fi
+
+  # The init system says which way the meetup is run and watched; OpenRC means Alpine and musl.
+  local init; init=$("${SSH[@]}" 'if [ -d /run/systemd/system ]; then echo systemd; elif command -v openrc >/dev/null; then echo openrc; fi')
+  case $init in systemd|openrc) ;; *) die "the server runs neither systemd nor OpenRC" ;; esac
+  rel=$tmp/v$V; pkg=gosh-$V-linux-aarch64; [ "$init" = openrc ] && pkg=$pkg-musl
+  mkdir -p "$rel"
+  for f in SHA256SUMS "$pkg.tar.gz"; do
+    curl -fsSL -o "$rel/$f" "https://github.com/wmacevoy/gosh/releases/download/v$V/$f" || die "cannot download gosh v$V's $f"
+  done
+  ( cd "$rel" && grep -E "  $pkg\.tar\.gz\$" SHA256SUMS | shasum -a 256 -c - ) || die "the download is not what SHA256SUMS says"
+  tar -xzf "$rel/$pkg.tar.gz" -C "$rel"
+
+  # The meetup as a service, so that it starts with the server and systemd counts its datagrams.
+  cat >"$tmp/gosh-meetup.service" <<EOF
+[Unit]
+Description=gosh meetup, UDP $PORT
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=$LOGIN
+ExecStart=/home/$LOGIN/.local/bin/gosh-server meetup $PORT
+Restart=on-failure
+RestartSec=5
+IPAccounting=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  # Idle: no datagram to the meetup since the last look, and nobody logged in.
+  cat >"$tmp/gosh-meetup-idle" <<EOF
+#!/bin/sh
+# Stops this server after $IDLE minutes with no datagram to the meetup and no login (bin/meetup).
+LIMIT=$IDLE
+STEP=5
+EOF
+  cat >>"$tmp/gosh-meetup-idle" <<'EOF'
+dir=/run/gosh-meetup-idle
+mkdir -p "$dir"
+now=$(systemctl show gosh-meetup.service -p IPIngressPackets --value)
+busy=no
+[ "$now" = "$(cat "$dir/packets" 2>/dev/null)" ] || busy=yes
+# (a login: any session but those of "tunnel", who only holds a reverse tunnel open)
+[ -z "$(loginctl list-sessions --no-legend 2>/dev/null | awk '$3 != "tunnel"')" ] || busy=yes
+echo "$now" >"$dir/packets"
+if [ "$busy" = yes ]; then echo 0 >"$dir/idle"; exit 0; fi
+idle=$(( $(cat "$dir/idle" 2>/dev/null || echo 0) + STEP ))
+echo "$idle" >"$dir/idle"
+[ "$idle" -lt "$LIMIT" ] || systemctl poweroff
+EOF
+  cat >"$tmp/gosh-meetup-idle.service" <<EOF
+[Unit]
+Description=stop this server when the gosh meetup is idle
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/gosh-meetup-idle
+EOF
+  cat >"$tmp/gosh-meetup-idle.timer" <<EOF
+[Unit]
+Description=look every 5 minutes whether the gosh meetup is idle
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  # The same under OpenRC (Alpine): supervise-daemon runs the meetup and starts it again, cron
+  # runs the idle check, and the datagrams are counted by an nftables rule that only counts. The
+  # check sets the rule up itself (again after each boot), so no firewall service is involved.
+  cat >"$tmp/gosh-meetup.openrc" <<EOF
+#!/sbin/openrc-run
+# gosh meetup (bin/meetup)
+description="gosh meetup, UDP $PORT"
+supervisor=supervise-daemon
+command=/home/$LOGIN/.local/bin/gosh-server
+command_args="meetup $PORT"
+command_user="$LOGIN"
+respawn_delay=5
+# Early, in the boot runlevel: it listens on 0.0.0.0 and ::, which works before the network has
+# addresses, so it need not wait for DHCP, cloud-init and the rest (about 8 s at each start).
+depend() { need localmount; after bootmisc; before cloud-init-local; }
+EOF
+  cat >"$tmp/gosh-meetup-idle.openrc" <<EOF
+#!/bin/sh
+# Stops this server after $IDLE minutes with no datagram to the meetup and no login (bin/meetup).
+LIMIT=$IDLE
+STEP=5
+PORT=$PORT
+EOF
+  cat >>"$tmp/gosh-meetup-idle.openrc" <<'EOF'
+dir=/run/gosh-meetup-idle
+mkdir -p "$dir"
+count() { nft list chain inet gosh_meetup input 2>/dev/null | sed -n "s/.*udp dport $PORT counter packets \([0-9]*\).*/\1/p"; }
+now=$(count)
+if [ -z "$now" ]; then
+  nft -f - <<NFT
+table inet gosh_meetup {
+  chain input { type filter hook input priority 0; policy accept; udp dport $PORT counter; }
+}
+NFT
+  now=$(count)
+fi
+busy=no
+[ "$now" = "$(cat "$dir/packets" 2>/dev/null)" ] || busy=yes
+# (a login: an ssh session that got past authentication, "sshd: USER@tty" or "sshd-session:
+# USER@notty", of anyone but "tunnel", who only holds a reverse tunnel open)
+ps -o args | grep -E '^sshd(-session)?: [a-z_][a-z0-9_.-]*@' | grep -qvE '^sshd(-session)?: tunnel@' && busy=yes
+echo "$now" >"$dir/packets"
+if [ "$busy" = yes ]; then echo 0 >"$dir/idle"; exit 0; fi
+idle=$(( $(cat "$dir/idle" 2>/dev/null || echo 0) + STEP ))
+echo "$idle" >"$dir/idle"
+[ "$idle" -lt "$LIMIT" ] || poweroff
+EOF
+
+  "${SSH[@]}" "mkdir -p .local/bin gosh-setup"
+  if [ "$init" = systemd ]; then
+    scp "${O[@]}" -q "$rel/$pkg/bin/gosh-server" "$rel/$pkg/bin/gosh-client" "$tmp/gosh-meetup.service" \
+        "$tmp/gosh-meetup-idle" "$tmp/gosh-meetup-idle.service" "$tmp/gosh-meetup-idle.timer" "$LOGIN@$at_scp:gosh-setup/"
+  else
+    scp "${O[@]}" -q "$rel/$pkg/bin/gosh-server" "$rel/$pkg/bin/gosh-client" "$tmp/gosh-meetup.openrc" \
+        "$tmp/gosh-meetup-idle.openrc" "$LOGIN@$at_scp:gosh-setup/"
+  fi
+  # sshd: the kept key its only host key (again, should a restart have made others), and
+  # forwarding on, which is how the jump works (ProxyJump, and a tunnel's -R); Alpine turns it off.
+  "${SSH[@]}" "$ROOT"'
+    set -e
+    changed=no
+    if [ -e /etc/ssh/ssh_host_rsa_key ] || [ -e /etc/ssh/ssh_host_ecdsa_key ]; then changed=yes; fi
+    '"$ONEKEY"'
+    fwd() { $S sshd -T | grep -qi "^allowtcpforwarding yes"; }
+    if ! fwd; then
+      $S mkdir -p /etc/ssh/sshd_config.d
+      echo "AllowTcpForwarding yes" | $S tee /etc/ssh/sshd_config.d/gosh-meetup.conf >/dev/null
+      fwd || $S sed -i "s/^AllowTcpForwarding no/AllowTcpForwarding yes/" /etc/ssh/sshd_config
+      fwd || { echo "could not turn on ssh forwarding" >&2; exit 1; }
+      changed=yes
+    fi
+    if [ $changed = yes ]; then
+      $S sshd -t
+      if command -v rc-service >/dev/null; then $S rc-service sshd restart; else $S systemctl restart sshd 2>/dev/null || $S systemctl restart ssh; fi
+    fi
+  '
+  if [ "$init" = systemd ]; then
+    "${SSH[@]}" "
+      set -e
+      cd gosh-setup
+      sudo systemctl stop gosh-meetup.service 2>/dev/null || true
+      install -m 755 gosh-server gosh-client \$HOME/.local/bin/
+      \$HOME/.local/bin/gosh-server --version >/dev/null || { echo 'gosh-server does not run here' >&2; exit 1; }
+      sudo install -o root -g root -m 644 gosh-meetup.service gosh-meetup-idle.service gosh-meetup-idle.timer /etc/systemd/system/
+      sudo install -o root -g root -m 755 gosh-meetup-idle /usr/local/sbin/gosh-meetup-idle
+      cd .. && rm -rf gosh-setup
+      sudo systemctl daemon-reload
+      sudo systemctl enable -q --now gosh-meetup.service
+      if [ $IDLE -gt 0 ]; then sudo systemctl enable -q --now gosh-meetup-idle.timer
+      else sudo systemctl disable -q --now gosh-meetup-idle.timer; fi
+      sleep 1
+      systemctl is-active -q gosh-meetup.service || { echo 'the meetup did not stay up' >&2; sudo systemctl status --no-pager gosh-meetup.service >&2; exit 1; }
+      \$HOME/.local/bin/gosh-server meetup-ticket | grep -q '^gosh-ticket ' || { echo 'no ticket' >&2; exit 1; }
+    "
+  else
+    "${SSH[@]}" "$ROOT
+      set -e
+      cd gosh-setup
+      \$S apk add -q nftables
+      \$S rc-service gosh-meetup stop 2>/dev/null || true
+      install -m 755 gosh-server gosh-client \$HOME/.local/bin/
+      \$HOME/.local/bin/gosh-server --version >/dev/null || { echo 'gosh-server does not run here' >&2; exit 1; }
+      \$S install -o root -g root -m 755 gosh-meetup.openrc /etc/init.d/gosh-meetup
+      \$S mkdir -p /usr/local/sbin
+      \$S install -o root -g root -m 755 gosh-meetup-idle.openrc /usr/local/sbin/gosh-meetup-idle
+      cd .. && rm -rf gosh-setup
+      \$S rc-update -q del gosh-meetup default 2>/dev/null || true
+      \$S rc-update -q add gosh-meetup boot
+      # A quicker start: no 10 s boot menu, and no ARP probe of the leased address, which the
+      # public IPv4 address waits for (about 5 s; a VPC has no duplicates).
+      \$S sed -i 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=0/' /etc/default/grub
+      \$S sed -i 's/^\\( *set timeout=\\)[0-9][0-9]*\$/\\10/' /boot/grub/grub.cfg
+      grep -qx noarp /etc/dhcpcd.conf || printf '# bin/meetup: no ARP probe of the leased address\\nnoarp\\n' | \$S tee -a /etc/dhcpcd.conf >/dev/null
+      \$S rc-service gosh-meetup start
+      \$S crontab -l -u root 2>/dev/null | grep -v gosh-meetup-idle >cron.new || true
+      [ $IDLE -le 0 ] || echo '*/5 * * * * /usr/local/sbin/gosh-meetup-idle' >>cron.new
+      \$S crontab -u root cron.new && rm -f cron.new
+      \$S rc-update -q add crond default
+      \$S rc-service crond status >/dev/null 2>&1 || \$S rc-service crond start
+      sleep 1
+      \$S rc-service gosh-meetup status >/dev/null || { echo 'the meetup did not stay up' >&2; exit 1; }
+      \$HOME/.local/bin/gosh-server meetup-ticket | grep -q '^gosh-ticket ' || { echo 'no ticket' >&2; exit 1; }
+    "
+  fi
+  if [ "$IDLE" -gt 0 ]; then say "it stops itself after $IDLE idle minutes; then: bin/meetup $P start"; fi
+  dns_sync "$i"
+  ssh_conf "$at" "$LOGIN"
+  say "the meetup is running at [$addr]:$PORT$(none "$a4" || echo " and $a4:$PORT") and gives tickets"
+  say "wrote $STATE/ssh_config; once, at the top of ~/.ssh/config:  Include ~/.config/gosh-cloud/*/ssh_config"
+  say "use:  ssh $NAME   and   gosh --meetup=$NAME HOST"
+}
+
+cmd_dns() {
+  key_check
+  [ -n "${MEETUP_ZONE:-}" ] || die "set MEETUP_ZONE to the hosted zone (e.g. example.org), and MEETUP_ZONE_PROFILE if it is in another account"
+  local zone=${MEETUP_ZONE%.} zp=${MEETUP_ZONE_PROFILE:-$P} i addr name zid
+  i=$(instance_id); none "$i" && die "no server: run 'bin/meetup $P up'"
+  addr=$(instance_addr "$i")
+  [ "$addr" = "$(want_addr)" ] || die "server is at $addr, not the address the key gives"
+  name=$(label).$zone
+  zid=$(aws --profile "$zp" route53 list-hosted-zones-by-name --dns-name "$zone." --query "HostedZones[?Name==\`$zone.\`]|[0].Id" --output text)
+  none "$zid" && die "profile $zp has no hosted zone $zone"
+  zid=${zid#/hostedzone/}
+  aws ec2 create-tags --resources "$i" --tags "Key=dns,Value=$name"
+  if [ "$zp" = "$P" ]; then
+    # The zone is in the server's account: note it, and `start` and `stop` keep the records.
+    aws ec2 create-tags --resources "$i" --tags "Key=dnszone,Value=$zid"
+    dns_sync "$i"
+  else
+    aws ec2 delete-tags --resources "$i" --tags Key=dnszone
+    aws --profile "$zp" route53 change-resource-record-sets --hosted-zone-id "$zid" --change-batch \
+      "{\"Comment\":\"gosh meetup (bin/meetup)\",\"Changes\":[{\"Action\":\"UPSERT\",\"ResourceRecordSet\":{\"Name\":\"$name.\",\"Type\":\"AAAA\",\"TTL\":300,\"ResourceRecords\":[{\"Value\":\"$addr\"}]}}]}" >/dev/null
+    say "$name AAAA $addr"
+    none "$(instance_addr4 "$i")" || say "no A record: the zone is in another account, and the IPv4 address changes at each start"
+  fi
+  say "use:  gosh --meetup=$(instance_login "$i")@$name:$PORT home"
+}
+
+# jump <port> <public key file>
+cmd_jump() {
+  [ $# -eq 2 ] || die "usage: bin/meetup $P jump PORT PUBKEYFILE"
+  local port=$1 keyfile=$2 i LOGIN at a4 tmp key
+  [[ $port =~ ^[0-9]+$ ]] && [ "$port" -ge 1024 ] && [ "$port" -le 65535 ] || die "PORT is a number from 1024 to 65535"
+  [ -f "$keyfile" ] || die "no file $keyfile"
+  key=$(cut -d' ' -f1,2 "$keyfile"); [[ $key =~ ^ssh-ed25519\ [A-Za-z0-9+/=]+$ ]] || die "$keyfile is not an ed25519 public key"
+  key_check
+  i=$(instance_id); none "$i" && die "no server: run 'bin/meetup $P up'"
+  [ "$(instance_state "$i")" = running ] || die "server $i is $(instance_state "$i"): run 'bin/meetup $P start'"
+  LOGIN=$(instance_login "$i"); at=$(instance_addr "$i"); a4=$(instance_addr4 "$i"); none "$a4" || at=$a4
+  tmp=$(mktemp -d)
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmp'" EXIT
+  echo "$at $(pub)" >"$tmp/known"
+  local J=(); [ -n "${MEETUP_JUMP:-}" ] && J=(-J "$MEETUP_JUMP")
+  # The key may only listen on that port of the loopback: no shell, no terminal, no other forward.
+  # (Alpine: busybox's adduser where there is no useradd. And on any image a "!" password becomes
+  # "*", no password all the same: Alpine's sshd has no PAM and takes "!" for a locked account,
+  # and refuses the key too.)
+  ssh ${J[@]+"${J[@]}"} -o "UserKnownHostsFile=$tmp/known" -o StrictHostKeyChecking=yes "$LOGIN@$at" "$ROOT
+    set -e
+    if ! id tunnel >/dev/null 2>&1; then
+      if command -v useradd >/dev/null; then \$S useradd --system --create-home --shell /sbin/nologin tunnel
+      else \$S addgroup -S tunnel; \$S adduser -S -D -h /home/tunnel -s /sbin/nologin -G tunnel tunnel; fi
+    fi
+    if \$S grep -q '^tunnel:!' /etc/shadow; then echo 'tunnel:*' | \$S chpasswd -e; fi
+    \$S install -d -o tunnel -g tunnel -m 700 /home/tunnel/.ssh
+    line='restrict,port-forwarding,permitlisten=\"$port\",permitopen=\"127.0.0.1:1\" $key'
+    \$S touch /home/tunnel/.ssh/authorized_keys
+    \$S grep -qF '$key' /home/tunnel/.ssh/authorized_keys || echo \"\$line\" | \$S tee -a /home/tunnel/.ssh/authorized_keys >/dev/null
+    \$S chown tunnel:tunnel /home/tunnel/.ssh/authorized_keys; \$S chmod 600 /home/tunnel/.ssh/authorized_keys
+    \$S cat /home/tunnel/.ssh/authorized_keys | cut -c1-90
+  "
+  say "the holder of that key may run:  ssh -N -R $port:localhost:22 tunnel@$(instance_dns "$i" | grep -v None || echo "$(instance_addr "$i")")"
+  say "and is then reached with:  ssh -J $LOGIN@NAME -p $port USER@localhost"
+}
+
+cmd_start() {
+  local i; i=$(instance_id); none "$i" && die "no server: run 'bin/meetup $P up'"
+  aws ec2 start-instances --instance-ids "$i" >/dev/null
+  aws ec2 wait instance-running --instance-ids "$i"
+  dns_sync "$i"
+  say "server $i is running at $(instance_addr "$i")$(none "$(instance_addr4 "$i")" || echo " and $(instance_addr4 "$i")"); the meetup answers a few seconds after"
+}
+
+cmd_stop() {
+  local i; i=$(instance_id); none "$i" && die "no server"
+  aws ec2 stop-instances --instance-ids "$i" >/dev/null
+  say "stopping server $i; its disk, address, keys and name's records stay"
+}
+
+# stun <address>: one STUN binding request to the meetup; true if it answers.
+stun() {
+  python3 -I - "$1" "$PORT" <<'PY'
+import os, socket, struct, sys, ipaddress
+host, port = sys.argv[1], int(sys.argv[2])
+fam = socket.AF_INET6 if ipaddress.ip_address(host).version == 6 else socket.AF_INET
+s = socket.socket(fam, socket.SOCK_DGRAM); s.settimeout(1)
+tid = os.urandom(12)
+try:
+    s.sendto(struct.pack('!HHI', 1, 0, 0x2112A442) + tid, (host, port))
+    data, _ = s.recvfrom(2048)
+except OSError:
+    sys.exit(1)
+sys.exit(0 if len(data) >= 20 and data[8:20] == tid and data[:2] == b'\x01\x01' else 1)
+PY
+}
+
+cmd_touch_aws() {
+  local i st a a4 n
+  i=$(instance_id); none "$i" && die "no server: run 'bin/meetup $P up'"
+  st=$(instance_state "$i")
+  case $st in
+    stopping) say "server $i is stopping; waiting, then starting it"
+              aws ec2 wait instance-stopped --instance-ids "$i"; cmd_start ;;
+    stopped)  cmd_start ;;
+    pending)  aws ec2 wait instance-running --instance-ids "$i" ;;
+  esac
+  a=$(instance_addr "$i"); a4=$(instance_addr4 "$i"); none "$a4" && a4=
+  # By IPv6 if this machine has it, else IPv4; for half a minute, for a server that has just started.
+  for n in $(seq 1 30); do stun_any "$a" $a4 && return; sleep 1; done
+  die "server $i is running but the meetup does not answer on UDP $PORT (at $a${a4:+ or $a4})"
+}
+
+# --- the waker -----------------------------------------------------------------------------------
+
+WAKE=gosh-meetup-wake
+WAKE_SECRET=$STATE/wake-secret
+WAKE_ENV=$STATE/wake.env
+
+# The waker's role is its own, and may do one thing: start this one server (and write its name's
+# records, if it has a name). `wake-setup` refuses a role with any other policy on it, and
+# `wake-check` checks all of this against AWS.
+# - StartInstances on the one instance, by its id, not by tag: a tag anyone with CreateTags could
+#   put on another server.
+# - Each EC2 and Route 53 statement only for calls made from inside the function
+#   (lambda:SourceFunctionArn), so the role's credentials are good for nothing elsewhere, even
+#   given to another function. The log statement has no such condition: Lambda writes the log
+#   itself, outside the function, and those calls do not carry the key.
+# - DescribeInstances cannot be limited to one instance (EC2 has no resource for it): it is read
+#   only, and limited to the region.
+# - The trust policy has no condition: whether Lambda passes aws:SourceArn when it takes on an
+#   execution role is not documented, and the condition above does the same work.
+WAKE_TRUST='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+
+wake_fn() { echo "arn:aws:lambda:$AWS_REGION:$1:function:$WAKE"; }   # wake_fn ACCOUNT
+
+# wake_policy ACCOUNT INSTANCE [ZONE NAME]: what the waker's role may do, and no more. With no
+# name, it may not touch Route 53 at all.
+wake_policy() {
+  local fn; fn=$(wake_fn "$1")
+  echo '{"Version":"2012-10-17","Statement":['
+  cat <<EOF
+ {"Sid":"Find","Effect":"Allow","Action":"ec2:DescribeInstances","Resource":"*",
+  "Condition":{"StringEquals":{"aws:RequestedRegion":"$AWS_REGION","lambda:SourceFunctionArn":"$fn"}}},
+ {"Sid":"StartTheMeetup","Effect":"Allow","Action":"ec2:StartInstances",
+  "Resource":"arn:aws:ec2:$AWS_REGION:$1:instance/$2",
+  "Condition":{"StringEquals":{"lambda:SourceFunctionArn":"$fn"}}},
+EOF
+  [ -z "${3:-}" ] || cat <<EOF
+ {"Sid":"ItsName","Effect":"Allow","Action":"route53:ChangeResourceRecordSets",
+  "Resource":"arn:aws:route53:::hostedzone/$3",
+  "Condition":{"StringEquals":{"lambda:SourceFunctionArn":"$fn"},
+   "ForAllValues:StringEquals":{
+    "route53:ChangeResourceRecordSetsNormalizedRecordNames":["$4"],
+    "route53:ChangeResourceRecordSetsRecordTypes":["A","AAAA"],
+    "route53:ChangeResourceRecordSetsActions":["UPSERT"]}}},
+EOF
+  cat <<EOF
+ {"Sid":"ItsLog","Effect":"Allow","Action":["logs:CreateLogStream","logs:PutLogEvents"],
+  "Resource":"arn:aws:logs:$AWS_REGION:$1:log-group:/aws/lambda/$WAKE:*"}
+]}
+EOF
+}
+
+cmd_wake_setup() {
+  local i acct name zone role tmp sha url envj n
+  i=$(instance_id); none "$i" && die "no server: run 'bin/meetup $P up'"
+  name=$(instance_dns "$i"); zone=$(instance_dnszone "$i")
+  if none "$name" || none "$zone"; then
+    name='' zone=''
+    say "the server has no name in a zone of this account: the waker will start it and write no records"
+  fi
+  acct=$(account)
+  tmp=$(mktemp -d)
+
+  if [ ! -f "$WAKE_SECRET" ]; then
+    mkdir -p -m 700 "$STATE"
+    (umask 077; openssl rand -hex 32 >"$WAKE_SECRET")
+    say "made the secret $WAKE_SECRET (keep it with the host key)"
+  fi
+  sha=$(tr -d '\n' <"$WAKE_SECRET" | openssl dgst -sha256 -r | cut -d' ' -f1)
+
+  aws logs create-log-group --log-group-name "/aws/lambda/$WAKE" 2>/dev/null || true
+  aws logs put-retention-policy --log-group-name "/aws/lambda/$WAKE" --retention-in-days 14
+
+  role="arn:aws:iam::$acct:role/$WAKE"
+  if ! aws iam get-role --role-name "$WAKE" >/dev/null 2>&1; then
+    aws iam create-role --role-name "$WAKE" --description "gosh meetup waker: start the meetup, name it (bin/meetup)" \
+      --assume-role-policy-document "$WAKE_TRUST" >/dev/null
+    say "made the role $WAKE"
+  else
+    # Its own role, or none: anything else on it would widen what the waker may do.
+    local extra
+    extra=$(aws iam list-attached-role-policies --role-name "$WAKE" --query 'AttachedPolicies[].PolicyArn' --output text)
+    extra="$extra $(aws iam list-role-policies --role-name "$WAKE" --query 'PolicyNames[]' --output text | tr '\t' '\n' | grep -vx "$WAKE" || true)"
+    [ -z "$(echo $extra)" ] || die "the role $WAKE has other policies on it ($(echo $extra)): remove them, or delete the role, and run this again"
+    aws iam update-assume-role-policy --role-name "$WAKE" --policy-document "$WAKE_TRUST"
+  fi
+  aws iam put-role-policy --role-name "$WAKE" --policy-name "$WAKE" --policy-document "$(wake_policy "$acct" "$i" "$zone" "$name")"
+
+  cp meetup/wake.py "$tmp/wake.py"; (cd "$tmp" && zip -q -X wake.zip wake.py)
+  envj="Variables={SECRET_SHA256=$sha,INSTANCE_ID=$i${name:+,DNS_NAME=$name,DNS_ZONE=$zone}}"
+  if aws lambda get-function --function-name "$WAKE" >/dev/null 2>&1; then
+    aws lambda update-function-code --function-name "$WAKE" --zip-file "fileb://$tmp/wake.zip" >/dev/null
+    aws lambda wait function-updated-v2 --function-name "$WAKE"
+    aws lambda update-function-configuration --function-name "$WAKE" --environment "$envj" >/dev/null
+    say "updated the function $WAKE"
+  else
+    for n in 1 2 3 4 5 6 7 8; do   # a new role takes some seconds to be usable by Lambda
+      aws lambda create-function --function-name "$WAKE" --runtime python3.13 --architectures arm64 \
+        --handler wake.handler --role "$role" --timeout 60 --memory-size 128 \
+        --description "gosh meetup waker (bin/meetup)" --environment "$envj" \
+        --zip-file "fileb://$tmp/wake.zip" >/dev/null 2>"$tmp/err" && break
+      grep -q 'cannot be assumed\|InvalidParameterValue' "$tmp/err" || { cat "$tmp/err" >&2; rm -rf "$tmp"; die "could not make the function"; }
+      [ "$n" = 8 ] && { cat "$tmp/err" >&2; rm -rf "$tmp"; die "the role is still not usable by Lambda"; }
+      sleep 5
+    done
+    say "made the function $WAKE"
+  fi
+  rm -rf "$tmp"
+  aws lambda wait function-updated-v2 --function-name "$WAKE"
+  # At most two at once: the URL is public, and this bounds what anyone can make it do.
+  aws lambda put-function-concurrency --function-name "$WAKE" --reserved-concurrent-executions 2 >/dev/null 2>&1 \
+    || say "(could not reserve its concurrency; the account's limit may be too low. Left as is.)"
+
+  url=$(aws lambda get-function-url-config --function-name "$WAKE" --query FunctionUrl --output text 2>/dev/null) \
+    || url=$(aws lambda create-function-url-config --function-name "$WAKE" --auth-type NONE --query FunctionUrl --output text)
+  aws lambda add-permission --function-name "$WAKE" --statement-id url --action lambda:InvokeFunctionUrl \
+    --principal '*' --function-url-auth-type NONE >/dev/null 2>&1 || true
+  aws lambda add-permission --function-name "$WAKE" --statement-id url-invoke --action lambda:InvokeFunction \
+    --principal '*' --invoked-via-function-url >/dev/null 2>&1 || true
+
+  printf '# written by bin/meetup %s wake-setup\nMEETUP_WAKE_URL=%s\nMEETUP_NAME=%s\nMEETUP_IPV6=%s\n' \
+    "$P" "$url" "$name" "$(instance_addr "$i")" >"$WAKE_ENV"
+  say "the waker is at $url (in $WAKE_ENV); bin/meetup $P touch uses it"
+  sleep 10   # IAM changes take some seconds to be seen everywhere
+  cmd_wake_check
+}
+
+# wake-check: read only. AWS's policy simulator, asked what the policy wake-setup writes may and
+# may not do (so it can be run before wake-setup); then the role and the function as they are in
+# AWS, held to that policy exactly; then the URL, asked without the secret. FAIL lines, and exit 1,
+# for anything wider than it should be.
+cmd_wake_check() {
+  local acct i name zone role fn fails=0 tmp got
+  i=$(instance_id); none "$i" && die "no server: run 'bin/meetup $P up'"
+  name=$(instance_dns "$i"); zone=$(instance_dnszone "$i")
+  if none "$name" || none "$zone"; then name='' zone=''; fi
+  acct=$(account); role="arn:aws:iam::$acct:role/$WAKE"; fn=$(wake_fn "$acct")
+  local pol; pol=$(wake_policy "$acct" "$i" "$zone" "$name")
+  tmp=$(mktemp -d)
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmp'" EXIT
+  ok() { echo "  OK   $*"; }
+  bad() { echo "  FAIL $*"; fails=$((fails + 1)); }
+  same_json() { python3 -I -c 'import json,sys
+c=lambda s: json.dumps(json.loads(s), sort_keys=True)
+sys.exit(0 if c(sys.argv[1])==c(sys.argv[2]) else 1)' "$1" "$2"; }
+
+  # The simulator drops lambda:SourceFunctionArn wherever a statement names a resource (seen
+  # 2026-11-26: the same StartInstances question allowed without the condition and denied with
+  # it, the key in the context both times), though IAM itself does enforce it (Lambda's guide,
+  # "Using source function ARN"). So the simulator is asked about the policy as it stands for
+  # calls from inside the function, that condition taken out; and the condition is checked in the
+  # policy's text, below.
+  local inner; inner=$(python3 -I -c 'import json,sys
+d=json.loads(sys.argv[1])
+for st in d["Statement"]:
+    c=st.get("Condition",{})
+    c.get("StringEquals",{}).pop("lambda:SourceFunctionArn",None)
+    if "StringEquals" in c and not c["StringEquals"]: del c["StringEquals"]
+    if "Condition" in st and not c: del st["Condition"]
+print(json.dumps(d))' "$pol")
+  say "the policy wake-setup writes, in its text"
+  if python3 -I -c 'import json,sys
+d=json.loads(sys.argv[1]); fn=sys.argv[2]
+ok=all(st["Sid"]=="ItsLog" or st.get("Condition",{}).get("StringEquals",{}).get("lambda:SourceFunctionArn")==fn
+       for st in d["Statement"])
+sys.exit(0 if ok else 1)' "$pol" "$fn"; then ok "every EC2 and Route 53 statement holds only for calls from inside $WAKE"
+  else bad "a statement other than the log's holds for calls from outside the function"; fi
+
+  say "what AWS's policy simulator says it allows, for calls from inside the function"
+  # sim WANT ACTION RESOURCE [CONTEXT_JSON]: one question; the context is the function's own
+  # unless given ("[]": a call from anywhere else).
+  sim() {
+    local want=$1 action=$2 res=$3
+    local ctx=${4:-'[{"ContextKeyName":"lambda:SourceFunctionArn","ContextKeyValues":["'$fn'"],"ContextKeyType":"string"},{"ContextKeyName":"aws:RequestedRegion","ContextKeyValues":["'$AWS_REGION'"],"ContextKeyType":"string"}]'}
+    local d; d=$(aws iam simulate-custom-policy --policy-input-list "$inner" --action-names "$action" \
+                 --resource-arns "$res" --context-entries "$ctx" --query 'EvaluationResults[0].EvalDecision' --output text) || d=error
+    local label="$action on ${res##*:}${5:+ ($5)}"
+    if [ "$want" = allowed ] && [ "$d" = allowed ]; then ok "may:     $label"
+    elif [ "$want" = denied ] && [ "$d" != allowed ] && [ "$d" != error ]; then ok "may not: $label"
+    else bad "$label: $d, wanted $want"; fi
+  }
+  local me="arn:aws:ec2:$AWS_REGION:$acct:instance/$i" other="arn:aws:ec2:$AWS_REGION:$acct:instance/i-0000000000000000f"
+  local region2='[{"ContextKeyName":"lambda:SourceFunctionArn","ContextKeyValues":["'$fn'"],"ContextKeyType":"string"},{"ContextKeyName":"aws:RequestedRegion","ContextKeyValues":["us-east-1"],"ContextKeyType":"string"}]'
+  sim allowed ec2:StartInstances "$me"
+  sim allowed ec2:DescribeInstances '*'
+  sim allowed logs:PutLogEvents "arn:aws:logs:$AWS_REGION:$acct:log-group:/aws/lambda/$WAKE:log-stream:x"
+  sim denied ec2:StartInstances "$other" "" "another server"
+  sim denied ec2:DescribeInstances '*' "$region2" "another region"
+  local a
+  for a in ec2:StopInstances ec2:TerminateInstances ec2:ModifyInstanceAttribute ec2:CreateTags; do sim denied "$a" "$me"; done
+  for a in ec2:RunInstances ssm:SendCommand s3:GetObject sts:AssumeRole iam:PassRole; do sim denied "$a" '*'; done
+  sim denied iam:PutRolePolicy "$role"
+  sim denied lambda:UpdateFunctionCode "$fn"
+  sim denied logs:PutLogEvents "arn:aws:logs:$AWS_REGION:$acct:log-group:other:log-stream:x" "" "another log"
+  local z="arn:aws:route53:::hostedzone/${zone:-Z0000000000000000000}"
+  # r53 NAME ACTION: the context of a change of NAME's A record by ACTION, from the function.
+  r53() { echo '[{"ContextKeyName":"lambda:SourceFunctionArn","ContextKeyValues":["'$fn'"],"ContextKeyType":"string"},{"ContextKeyName":"route53:ChangeResourceRecordSetsNormalizedRecordNames","ContextKeyValues":["'$1'"],"ContextKeyType":"stringList"},{"ContextKeyName":"route53:ChangeResourceRecordSetsRecordTypes","ContextKeyValues":["A"],"ContextKeyType":"stringList"},{"ContextKeyName":"route53:ChangeResourceRecordSetsActions","ContextKeyValues":["'$2'"],"ContextKeyType":"stringList"}]'; }
+  if [ -n "$name" ]; then
+    sim allowed route53:ChangeResourceRecordSets "$z" "$(r53 "$name" UPSERT)" "its name's A record"
+    sim denied route53:ChangeResourceRecordSets "$z" "$(r53 "$name" DELETE)" "deleting it"
+    sim denied route53:ChangeResourceRecordSets "$z" "$(r53 "other.$name" UPSERT)" "another name"
+  else
+    sim denied route53:ChangeResourceRecordSets "$z" "$(r53 x UPSERT)" "no name: no Route 53 at all"
+  fi
+
+
+  # The live role is then held to that policy exactly, and to nothing else on it.
+  say "the waker's role, $role"
+  got=$(aws iam get-role --role-name "$WAKE" --query Role.AssumeRolePolicyDocument --output json) || die "no role $WAKE: run 'bin/meetup $P wake-setup'"
+  if same_json "$got" "$WAKE_TRUST"; then ok "only Lambda may take it on"; else bad "its trust policy is not the one wake-setup writes: $got"; fi
+  got=$(aws iam list-attached-role-policies --role-name "$WAKE" --query 'AttachedPolicies[].PolicyArn' --output text)
+  if [ -z "$got" ]; then ok "no managed policy attached"; else bad "managed policies attached: $got"; fi
+  got=$(aws iam list-role-policies --role-name "$WAKE" --query 'PolicyNames[]' --output text)
+  if [ "$got" = "$WAKE" ]; then ok "one inline policy, $WAKE"; else bad "inline policies: ${got:-none}, not just $WAKE"; fi
+  got=$(aws iam get-role-policy --role-name "$WAKE" --policy-name "$WAKE" --query PolicyDocument --output json 2>/dev/null || echo '{}')
+  if same_json "$got" "$pol"; then ok "the policy is the one wake-setup writes, for server $i"
+  else bad "the policy is not the one wake-setup would write now (an older one, or the server made again): bin/meetup $P wake-setup"; fi
+
+  say "the function, $fn"
+  got=$(aws lambda get-function-configuration --function-name "$WAKE" --query Role --output text) || die "no function $WAKE"
+  if [ "$got" = "$role" ]; then ok "runs as that role"; else bad "runs as $got"; fi
+  got=$(aws lambda get-function-configuration --function-name "$WAKE" --query Environment.Variables.INSTANCE_ID --output text)
+  if [ "$got" = "$i" ]; then ok "starts server $i, the meetup now"
+  elif none "$got"; then bad "the waker names no server (INSTANCE_ID; an older waker, which finds it by tag): bin/meetup $P wake-setup"
+  else bad "id drift: the waker is set to start $got, but the meetup is $i (made again by up?): bin/meetup $P wake-setup"; fi
+  curl -fsS -o "$tmp/code.zip" "$(aws lambda get-function --function-name "$WAKE" --query Code.Location --output text)" \
+    && unzip -p "$tmp/code.zip" wake.py >"$tmp/wake.py" 2>/dev/null
+  if cmp -s "$tmp/wake.py" meetup/wake.py; then ok "its code is meetup/wake.py"; else bad "its code is not meetup/wake.py"; fi
+  got=$(aws lambda get-policy --function-name "$WAKE" --query Policy --output text)
+  if python3 -I -c 'import json,sys
+st=json.loads(sys.argv[1])["Statement"]
+want={"lambda:InvokeFunctionUrl":"lambda:FunctionUrlAuthType","lambda:InvokeFunction":"lambda:InvokedViaFunctionUrl"}
+ok=all(s.get("Effect")=="Allow" and s.get("Action") in want
+       and want[s["Action"]] in json.dumps(s.get("Condition",{})) for s in st)
+sys.exit(0 if ok else 1)' "$got"; then ok "may be invoked only through its URL"
+  else bad "its resource policy allows more than invoking through its URL: $got"; fi
+  got=$(aws lambda get-function-concurrency --function-name "$WAKE" --query ReservedConcurrentExecutions --output text)
+  if [ "$got" = 2 ]; then ok "at most two at once"; else echo "  WARN reserved concurrency is ${got:-not set}, not 2"; fi
+
+  if wake_load; then
+    say "the URL, $MEETUP_WAKE_URL, without the secret"
+    got=$(curl -s -o /dev/null -w '%{http_code}' "$MEETUP_WAKE_URL")
+    if [ "$got" = 405 ]; then ok "GET: 405"; else bad "GET: $got, wanted 405"; fi
+    got=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'X-Meetup-Wake: wrong' "$MEETUP_WAKE_URL")
+    if [ "$got" = 401 ]; then ok "POST with a wrong secret: 401"; else bad "POST with a wrong secret: $got, wanted 401"; fi
+  fi
+  [ "$fails" = 0 ] || die "$fails checks failed"
+  say "the waker may start server $i$( [ -n "$name" ] && echo " and write $name's records") and nothing else that was asked"
+}
+
+# wake_post: POST the secret to the waker; prints "STATUS JSON". The secret is read from its
+# file, never put on a command line.
+wake_post() {
+  python3 -I - "$MEETUP_WAKE_URL" "$WAKE_SECRET" <<'WAKEPY'
+import sys, urllib.request, urllib.error
+url, f = sys.argv[1], sys.argv[2]
+secret = open(f).read().strip()
+req = urllib.request.Request(url, data=b"", method="POST", headers={"X-Meetup-Wake": secret})
+try:
+    with urllib.request.urlopen(req, timeout=75) as r:
+        print(r.status, r.read().decode())
+except urllib.error.HTTPError as e:
+    print(e.code, e.read().decode())
+except OSError as e:
+    print(0, '{"error": "%s"}' % str(e).replace('"', "'"))
+WAKEPY
+}
+
+wake_load() {
+  [ -f "$WAKE_ENV" ] && [ -f "$WAKE_SECRET" ] || return 1
+  . "$WAKE_ENV"
+  [ -n "${MEETUP_WAKE_URL:-}" ] && { [ -n "${MEETUP_NAME:-}" ] || [ -n "${MEETUP_IPV6:-}" ]; }
+}
+
+# json_get JSON KEY: one value from the waker's answer ("" for null).
+json_get() { python3 -I -c 'import json,sys
+try: v=json.loads(sys.argv[1]).get(sys.argv[2])
+except Exception: v=None
+print("" if v is None else v)' "$1" "$2"; }
+
+# stun_any ADDRESS...: true if the meetup answers at one of them; says which, and points the ssh
+# config at it.
+stun_any() {
+  local a
+  for a in "$@"; do
+    if stun "$a" 2>/dev/null; then
+      say "touched the meetup at $a: its idle hour starts again"
+      ssh_conf "$a"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# touch_addrs: where the meetup may be, from what this side knows without AWS: its name's records,
+# its IPv6 address (which does not change), and the address it last answered at.
+touch_addrs() {
+  [ -z "${MEETUP_NAME:-}" ] || name_addrs "$MEETUP_NAME"
+  [ -z "${MEETUP_IPV6:-}" ] || echo "$MEETUP_IPV6"
+  sed -n 's/^ *HostName //p' "$STATE/ssh_config" 2>/dev/null | head -n 1
+}
+
+# name_addrs NAME: its AAAA and A records as this machine resolves them, IPv6 first.
+name_addrs() { python3 -I -c 'import socket,sys
+try: print(*sorted({a[4][0] for a in socket.getaddrinfo(sys.argv[1],None,proto=socket.IPPROTO_UDP)}, key=lambda a: ":" not in a))
+except OSError: pass' "$1"; }
+
+WOKE=
+cmd_wake() {
+  wake_load || die "no waker set up for $P ($WAKE_ENV, $WAKE_SECRET): run 'bin/meetup $P wake-setup'"
+  local n r code body st v6 v4
+  for n in $(seq 1 12); do
+    r=$(wake_post); code=${r%% *}; body=${r#* }
+    case $code in
+      200) st=$(json_get "$body" state); v6=$(json_get "$body" ipv6); v4=$(json_get "$body" ipv4)
+           [ "$st" = running ] || die "the waker says the server is '$st'"
+           say "server is running at $v6${v4:+ and $v4}; the meetup answers a few seconds after"
+           WOKE="$v6 $v4"; return 0 ;;
+      409) [ "$n" = 1 ] && say "the server is stopping; it can be started once it has stopped"; sleep 10 ;;
+      404) die "the waker finds no server by the id it was given (the meetup made again by up?): bin/meetup $P wake-setup, with an AWS login" ;;
+      *)   die "the waker answered $code: $body" ;;
+    esac
+  done
+  die "the server was still stopping after two minutes"
+}
+
+cmd_touch() {
+  local n
+  if wake_load; then
+    # Without AWS: the meetup by its name; no answer, the waker, then its new addresses.
+    stun_any $(touch_addrs) && return
+    say "no answer from the meetup${MEETUP_NAME:+ at $MEETUP_NAME}: waking it"
+    cmd_wake
+    for n in $(seq 1 45); do stun_any $WOKE && return; sleep 1; done
+    die "the server is running but the meetup does not answer on UDP $PORT (at $WOKE)"
+  fi
+  cmd_touch_aws
+}
+
+cmd_down() {
+  local acct vpc sub igw sg i
+  acct=$(account)
+  say "account $acct, region $AWS_REGION: this deletes the server and its network. The host key in $STATE is kept."
+  read -r -p "type $NAME to go on: " ok; [ "$ok" = "$NAME" ] || die "nothing done"
+  i=$(instance_id)
+  if ! none "$i"; then
+    aws ec2 terminate-instances --instance-ids "$i" >/dev/null
+    say "ending server $i"; aws ec2 wait instance-terminated --instance-ids "$i"
+  fi
+  vpc=$(vpc_id)
+  none "$(keypair)" || aws ec2 delete-key-pair --key-name "$NAME" >/dev/null
+  if ! none "$vpc"; then
+    sg=$(sg_id "$vpc"); none "$sg" || aws ec2 delete-security-group --group-id "$sg" >/dev/null
+  fi
+  sub=$(subnet_id); none "$sub" || aws ec2 delete-subnet --subnet-id "$sub"
+  igw=$(igw_id)
+  if ! none "$igw"; then
+    none "$(igw_vpc "$igw")" || aws ec2 detach-internet-gateway --internet-gateway-id "$igw" --vpc-id "$(igw_vpc "$igw")"
+    aws ec2 delete-internet-gateway --internet-gateway-id "$igw"
+  fi
+  none "$vpc" || aws ec2 delete-vpc --vpc-id "$vpc"
+  say "any AAAA record made by 'dns' is left in its zone; 'dns' after the next 'up' moves it"
+  say "gone. 'up' with the same key gives the same host half, in a new /56 from Amazon."
+}
+
+case $CMD in
+  key) cmd_key ;; address) cmd_address ;; status) cmd_status ;;
+  up) cmd_up ;; install) cmd_install ;; dns) cmd_dns ;; jump) shift 2; cmd_jump "$@" ;; start) cmd_start ;; stop) cmd_stop ;; touch) cmd_touch ;; down) cmd_down ;;
+  wake-setup) cmd_wake_setup ;; wake) cmd_wake ;; wake-check) cmd_wake_check ;;
+  *) die "unknown command '$CMD'" ;;
+esac
