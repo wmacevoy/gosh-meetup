@@ -36,7 +36,9 @@ STATE=${MEETUP_STATE:-$HOME/.config/gosh-cloud/$PROFILE}
 PORT=${MEETUP_PORT:-3478}
 JUMP_PORT=${MEETUP_JUMP_PORT:-2222}  # where a machine with no way in keeps its reverse tunnel
 ALIAS=gosh-meetup                    # the ssh alias, as bin/meetup writes it
-KEY=$STATE/ssh_host_ed25519_key
+HOSTKEY=${MEETUP_HOSTKEY:-ed25519}  # the kind of the kept host key: ed25519 or rsa
+KEY=$STATE/ssh_host_${HOSTKEY}_key
+KTYPE=ssh-$HOSTKEY
 export MEETUP_STATE=$STATE
 
 fails=0 warns=0
@@ -126,11 +128,11 @@ else
     want=$(cut -d' ' -f2 "$KEY.pub") kh=
     for f in $(awk '$1=="userknownhostsfile"{$1=""; print}' <<<"$cfg"); do
       f=${f/#\~/$HOME}
-      kh=$(ssh-keygen -F "${hka:-$host}" -f "$f" 2>/dev/null | grep -v '^#' | awk '$2=="ssh-ed25519"{print $3; exit}')
+      kh=$(ssh-keygen -F "${hka:-$host}" -f "$f" 2>/dev/null | grep -v '^#' | awk -v t="$KTYPE" '$2==t{print $3; exit}')
       [ -n "$kh" ] && break
     done
     if [ "$kh" = "$want" ]; then ok "known_hosts holds the kept key for ${hka:-$host}"
-    elif [ -z "$kh" ]; then fail "no known_hosts has an ed25519 key for ${hka:-$host}: ssh $ALIAS would ask"
+    elif [ -z "$kh" ]; then fail "no known_hosts has an $HOSTKEY key for ${hka:-$host}: ssh $ALIAS would ask"
     else fail "known_hosts has a different key for ${hka:-$host} than $KEY.pub"; fi
   fi
 fi

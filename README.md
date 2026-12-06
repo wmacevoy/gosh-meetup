@@ -13,6 +13,9 @@ stopped (its 1 GB disk), and about $0.01 an hour while running, IPv4 address inc
   (`aws configure sso`, or `aws login`).
 - gosh on your machine (`gosh --version`).
 - An ssh key, `~/.ssh/id_ed25519.pub` (or `MEETUP_SSH_PUB`).
+- The server's host key is ed25519 unless `MEETUP_HOSTKEY=rsa` (RSA-4096), for those who would
+  rather not rest the meetup's identity on an elliptic curve. The key gives the address, so the
+  choice is made once, before `key`.
 - `bash`, `python3`, `curl`, `dig`.
 
 ## Quick start

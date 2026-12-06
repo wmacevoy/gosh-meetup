@@ -5,7 +5,8 @@
 #
 # Usage: bin/meetup <profile> <command>     (<profile>: the AWS CLI profile of your account)
 #
-#   key       make the server's ssh host key, in the state directory (once; keep a copy safe)
+#   key       make the server's ssh host key, in the state directory (once; keep a copy safe);
+#             ed25519, or RSA-4096 with MEETUP_HOSTKEY=rsa
 #   address   print the address the key gives (the full one once the VPC exists)
 #   status    what exists in the account, and whether the server is at the key's address (read-only)
 #   up        create what is missing: VPC, subnet, gateway, route, security group, key pair, server
@@ -47,6 +48,15 @@
 # first 64 bits of the key's ordinary SHA-256 fingerprint, that is of SHA-256 over the public
 # key as ssh sends it. Anyone can check it:
 #     ssh-keyscan -t ed25519 HOST | ssh-keygen -l -E sha256 -f -      (base64 of the same hash)
+# (-t rsa for an RSA key.)
+#
+# The key's kind, MEETUP_HOSTKEY: ed25519 (the default) or rsa (4096 bits). RSA is for those who
+# would rather not rest the meetup's identity on an elliptic curve. The kinds are kept in files of
+# their own (ssh_host_ed25519_key, ssh_host_rsa_key), so changing kind is a new key beside the old,
+# and so a new address and a new name: the server must be made again (end it, then `up`, `install`,
+# `dns`, `wake-setup`, and `jump` again for each tunnel). The kept key is the server's only host
+# key whatever its kind; the key a new server makes for itself at its first start, which `install`
+# first logs in against, is ed25519 on every image here, and is removed.
 #
 # The name, if you have a domain: the host half with hyphens, 3f2a-91c4-0b7e-6d58, under a zone
 # of yours in Route 53 (about $0.50/month for the zone, and the domain's own price). So the key
@@ -127,10 +137,14 @@
 #   MEETUP_SSH_FROM  IPv6 range allowed to ssh in [::/0, as gosh's guide has it]
 #   MEETUP_SSH_FROM4 IPv4 range allowed to ssh in, when it has IPv4 [0.0.0.0/0]
 #   MEETUP_SSH_PUB   ssh public key to log in with [~/.ssh/id_ed25519.pub]
+#   MEETUP_HOSTKEY   the kind of the server's host key: ed25519 or rsa [ed25519]
 #   MEETUP_ZONE      for `dns`: the hosted zone to put the name in, e.g. example.org
 #   MEETUP_ZONE_PROFILE  for `dns`: the profile that holds that zone [the same profile]
 #   MEETUP_JUMP      user@host with IPv6 that `install` goes through, when this machine has none
 #   GOSH_VERSION     gosh release to install [0.3.1]
+#   GOSH_RELEASES    where releases are, one directory per tag; a file:// URL for copies made
+#                    with `gh release download` while the repository is private
+#                    [https://github.com/wmacevoy/gosh/releases/download]
 #   MEETUP_YES=1     do not ask before `up`
 #
 # Cost, about, t4g.nano: stopped, its disk, $0.08/month a GB (alpine $0.08, al2023 $0.16);
@@ -167,6 +181,7 @@ SSH_FROM=${MEETUP_SSH_FROM:-::/0}
 SSH_FROM4=${MEETUP_SSH_FROM4:-0.0.0.0/0}
 SSH_PUB=${MEETUP_SSH_PUB:-$HOME/.ssh/id_ed25519.pub}
 V=${GOSH_VERSION:-0.3.1}
+RELEASES=${GOSH_RELEASES:-https://github.com/wmacevoy/gosh/releases/download}
 IDLE=${MEETUP_IDLE:-60}
 IPV4=${MEETUP_IPV4:-1}
 IMAGE=${MEETUP_IMAGE:-alpine}
@@ -181,16 +196,24 @@ esac
 STATE=${MEETUP_STATE:-$HOME/.config/gosh-cloud/$P}
 case $STATE in /*) ;; *) STATE=$PWD/$STATE ;; esac   # before the cd below
 cd "$(dirname "$0")/.."
-KEY=$STATE/ssh_host_ed25519_key
+HOSTKEY=${MEETUP_HOSTKEY:-ed25519}
+case $HOSTKEY in
+  ed25519) KTYPE=ssh-ed25519 ;;
+  rsa) KTYPE=ssh-rsa ;;
+  *) die "MEETUP_HOSTKEY is ed25519 or rsa, not '$HOSTKEY'" ;;
+esac
+KEY=$STATE/ssh_host_${HOSTKEY}_key
+KFILE=${KEY##*/}
 
 # --- the key and the address -------------------------------------------------------------------
 
 key_check() {
   [ -f "$KEY" ] && [ -f "$KEY.pub" ] || die "no host key at $KEY: run 'bin/meetup $P key' first"
-  [ "$(cut -d' ' -f1 "$KEY.pub")" = ssh-ed25519 ] || die "$KEY.pub is not an ed25519 key"
+  [ "$(cut -d' ' -f1 "$KEY.pub")" = "$KTYPE" ] || die "$KEY.pub is not an $HOSTKEY key"
+  [ "$HOSTKEY" != rsa ] || [ "$(ssh-keygen -l -f "$KEY.pub" | cut -d' ' -f1)" -ge 3072 ] || die "$KEY.pub has fewer than 3072 bits"
 }
 
-# "ssh-ed25519 AAAA...": the public key without its comment.
+# "ssh-ed25519 AAAA..." (or "ssh-rsa AAAA..."): the public key without its comment.
 pub() { cut -d' ' -f1,2 "$KEY.pub"; }
 
 # iid <"type base64">: the host half of the address, 16 hex digits: the first 64 bits of the
@@ -267,11 +290,12 @@ ami_id() {
 # Run first in every command run as root on the server: sudo, or doas where there is no sudo (Alpine).
 ROOT='S=sudo; command -v sudo >/dev/null 2>&1 || S=doas'
 
-# The kept ed25519 key as the server's only host key: the others removed, and on Alpine its sshd
+# The kept key as the server's only host key: the others removed, and on Alpine its sshd
 # service told not to make them again when it starts (it makes any that are missing). After ROOT.
+OTHERS=; for k in rsa ecdsa ed25519; do [ "$k" = "$HOSTKEY" ] || OTHERS="$OTHERS /etc/ssh/ssh_host_${k}_key"; done
 ONEKEY='if [ -f /etc/conf.d/sshd ] && ! grep -q "^sshd_disable_keygen=yes" /etc/conf.d/sshd; then
         echo sshd_disable_keygen=yes | $S tee -a /etc/conf.d/sshd >/dev/null; fi
-      $S rm -f /etc/ssh/ssh_host_rsa_key /etc/ssh/ssh_host_rsa_key.pub /etc/ssh/ssh_host_ecdsa_key /etc/ssh/ssh_host_ecdsa_key.pub'
+      for k in'"$OTHERS"'; do $S rm -f $k $k.pub; done'
 
 # The address the key gives in the subnet that exists; dies if there is no subnet yet.
 want_addr() {
@@ -280,7 +304,8 @@ want_addr() {
 }
 
 # console_key: reads a server's console output; prints the ed25519 host key it made at its
-# first start ("ssh-ed25519 AAAA..."), from the block cloud-init prints, or nothing.
+# first start ("ssh-ed25519 AAAA..."), from the block cloud-init prints, or nothing. Whatever the
+# kept key's kind: this is only the key `install` first logs in against.
 console_key() {
   sed -n '/BEGIN SSH HOST KEY KEYS/,/END SSH HOST KEY KEYS/p' \
     | grep -oE 'ssh-ed25519 AAAA[A-Za-z0-9+/=]+' | tail -n 1 || true
@@ -304,6 +329,7 @@ ssh_conf() {
     echo "  HostName $addr"
     [ -z "$login" ] || echo "  User $login"
     echo "  HostKeyAlias $NAME"
+    [ "$HOSTKEY" != rsa ] || echo "  HostKeyAlgorithms rsa-sha2-512,rsa-sha2-256"
     echo "  UserKnownHostsFile \"$STATE/known_hosts\""
     echo "  StrictHostKeyChecking yes"
   } >"$f"
@@ -318,7 +344,8 @@ cmd_key() {
     git -C "$STATE" config --get filter.git-crypt.clean >/dev/null \
       || die "$STATE is in a git repository that git-crypt does not encrypt, or is locked: the key would be committed in the clear"
   fi
-  ssh-keygen -q -t ed25519 -N '' -C "$NAME" -f "$KEY"
+  if [ "$HOSTKEY" = rsa ]; then ssh-keygen -q -t rsa -b 4096 -N '' -C "$NAME" -f "$KEY"
+  else ssh-keygen -q -t ed25519 -N '' -C "$NAME" -f "$KEY"; fi
   key_check
   say "made $KEY and $KEY.pub; host half of the address: $(iid "$(pub)")"
   say "keep a copy of $STATE somewhere private: the key is the meetup's identity and its address"
@@ -537,9 +564,9 @@ cmd_install() {
       || die "could not log in to $at against the key in its console output (is this machine on IPv6, or MEETUP_JUMP set? is $SSH_PUB's key loaded?)"
     ssh "${O1[@]}" "$LOGIN@$at" "$ROOT"'
       set -e
-      $S install -o root -g root -m 600 ssh_host_ed25519_key /etc/ssh/ssh_host_ed25519_key
-      $S install -o root -g root -m 644 ssh_host_ed25519_key.pub /etc/ssh/ssh_host_ed25519_key.pub
-      rm -f ssh_host_ed25519_key ssh_host_ed25519_key.pub
+      $S install -o root -g root -m 600 '"$KFILE"' /etc/ssh/'"$KFILE"'
+      $S install -o root -g root -m 644 '"$KFILE"'.pub /etc/ssh/'"$KFILE"'.pub
+      rm -f '"$KFILE"' '"$KFILE"'.pub
       '"$ONEKEY"'
       $S sshd -t
       if command -v rc-service >/dev/null; then $S rc-service sshd restart
@@ -555,7 +582,7 @@ cmd_install() {
   rel=$tmp/v$V; pkg=gosh-$V-linux-aarch64; [ "$init" = openrc ] && pkg=$pkg-musl
   mkdir -p "$rel"
   for f in SHA256SUMS "$pkg.tar.gz"; do
-    curl -fsSL -o "$rel/$f" "https://github.com/wmacevoy/gosh/releases/download/v$V/$f" || die "cannot download gosh v$V's $f"
+    curl -fsSL -o "$rel/$f" "$RELEASES/v$V/$f" || die "cannot download gosh v$V's $f from $RELEASES"
   done
   ( cd "$rel" && grep -E "  $pkg\.tar\.gz\$" SHA256SUMS | shasum -a 256 -c - ) || die "the download is not what SHA256SUMS says"
   tar -xzf "$rel/$pkg.tar.gz" -C "$rel"
@@ -679,7 +706,7 @@ EOF
   "${SSH[@]}" "$ROOT"'
     set -e
     changed=no
-    if [ -e /etc/ssh/ssh_host_rsa_key ] || [ -e /etc/ssh/ssh_host_ecdsa_key ]; then changed=yes; fi
+    for k in'"$OTHERS"'; do [ ! -e $k ] || changed=yes; done
     '"$ONEKEY"'
     fwd() { $S sshd -T | grep -qi "^allowtcpforwarding yes"; }
     if ! fwd; then
@@ -782,7 +809,7 @@ cmd_jump() {
   local port=$1 keyfile=$2 i LOGIN at a4 tmp key
   [[ $port =~ ^[0-9]+$ ]] && [ "$port" -ge 1024 ] && [ "$port" -le 65535 ] || die "PORT is a number from 1024 to 65535"
   [ -f "$keyfile" ] || die "no file $keyfile"
-  key=$(cut -d' ' -f1,2 "$keyfile"); [[ $key =~ ^ssh-ed25519\ [A-Za-z0-9+/=]+$ ]] || die "$keyfile is not an ed25519 public key"
+  key=$(cut -d' ' -f1,2 "$keyfile"); [[ $key =~ ^ssh-(ed25519|rsa)\ [A-Za-z0-9+/=]+$ ]] || die "$keyfile is not an ed25519 or RSA public key"
   key_check
   i=$(instance_id); none "$i" && die "no server: run 'bin/meetup $P up'"
   [ "$(instance_state "$i")" = running ] || die "server $i is $(instance_state "$i"): run 'bin/meetup $P start'"
